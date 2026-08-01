@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +30,105 @@ func TestAppServerSession_ApplyThreadRuntimeState(t *testing.T) {
 	}
 	if got := s.GetReasoningEffort(); got != "xhigh" {
 		t.Fatalf("GetReasoningEffort() = %q, want xhigh", got)
+	}
+}
+
+func TestAppServerSession_CommandArgsLimitsCollaboration(t *testing.T) {
+	s := &appServerSession{
+		url:             "stdio://",
+		model:           "gpt-5.6-sol",
+		effort:          "high",
+		maxAgentThreads: 2,
+		maxAgentDepth:   1,
+	}
+	args := s.commandArgs()
+	if !containsSequence(args, []string{"-c", "agents.max_threads=2"}) {
+		t.Fatalf("args missing agents.max_threads: %v", args)
+	}
+	if !containsSequence(args, []string{"-c", "agents.max_depth=1"}) {
+		t.Fatalf("args missing agents.max_depth: %v", args)
+	}
+	if !containsSequence(args, []string{"-c", `model="gpt-5.6-sol"`}) {
+		t.Fatalf("args missing configured model: %v", args)
+	}
+	if !containsSequence(args, []string{"-c", `model_reasoning_effort="high"`}) {
+		t.Fatalf("args missing configured reasoning effort: %v", args)
+	}
+}
+
+func TestAppServerSession_LocalHandshake(t *testing.T) {
+	if os.Getenv("CC_CODEX_APP_SERVER_INTEGRATION") != "1" {
+		t.Skip("set CC_CODEX_APP_SERVER_INTEGRATION=1 to run the local Codex app-server handshake")
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "CodexCLI", "codex.exe")); err != nil {
+		t.Skip("local Codex CLI installation not found")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := newAppServerSession(
+		ctx,
+		"stdio://",
+		t.TempDir(),
+		"gpt-5.6-sol",
+		"high",
+		"yolo",
+		"",
+		"",
+		"",
+		nil,
+		"",
+		"",
+		"",
+		2,
+		1,
+	)
+	if err != nil {
+		t.Fatalf("newAppServerSession() handshake error = %v", err)
+	}
+	if session.CurrentSessionID() == "" {
+		t.Fatal("handshake returned an empty thread id")
+	}
+	if !session.Alive() {
+		t.Fatal("session is not alive after handshake")
+	}
+	if err := session.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestAppServerSession_CollabAgentCallsAreEmittedAsToolEvents(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 2)}
+	s.handleItemStarted(map[string]any{
+		"type":   "collabAgentToolCall",
+		"tool":   "spawnAgent",
+		"prompt": "Review the extracted legal facts only.",
+	})
+	started := <-s.events
+	if started.Type != core.EventToolUse || started.ToolName != "Agent:spawnAgent" {
+		t.Fatalf("started event = %#v", started)
+	}
+	if started.ToolInput != "Review the extracted legal facts only." {
+		t.Fatalf("started tool input = %q", started.ToolInput)
+	}
+
+	s.handleItemCompleted(map[string]any{
+		"type":   "collabAgentToolCall",
+		"tool":   "spawnAgent",
+		"status": "completed",
+		"agentsStates": map[string]any{
+			"thread-reviewer": map[string]any{"status": "completed"},
+		},
+	})
+	completed := <-s.events
+	if completed.Type != core.EventToolResult || completed.ToolName != "Agent:spawnAgent" {
+		t.Fatalf("completed event = %#v", completed)
+	}
+	if completed.ToolSuccess == nil || !*completed.ToolSuccess {
+		t.Fatalf("completed success = %#v", completed.ToolSuccess)
+	}
+	if !strings.Contains(completed.ToolResult, "thread-reviewer") {
+		t.Fatalf("completed result = %q", completed.ToolResult)
 	}
 }
 
@@ -128,6 +230,196 @@ func TestAppServerSession_HandleThreadTokenUsageUpdatedCachesContextUsage(t *tes
 	}
 	if usage.InputTokens != 40849 {
 		t.Fatalf("input tokens = %d, want 40849", usage.InputTokens)
+	}
+}
+
+func TestAppServerSession_TurnCompletedFailureEmitsClassifiedCapacityError(t *testing.T) {
+	s := &appServerSession{
+		events: make(chan core.Event, 2),
+	}
+	s.stateMu.Lock()
+	s.currentTurn = "turn-1"
+	s.stateMu.Unlock()
+
+	s.handleNotification("turn/completed", json.RawMessage(`{
+		"threadId":"thread-1",
+		"turn":{
+			"id":"turn-1",
+			"status":"failed",
+			"items":[],
+			"error":{
+				"message":"Selected model is at capacity. Please try a different model.",
+				"codexErrorInfo":"serverOverloaded"
+			}
+		}
+	}`))
+
+	event := <-s.events
+	if event.Type != core.EventError {
+		t.Fatalf("event type = %s, want %s", event.Type, core.EventError)
+	}
+	if event.Error == nil || !strings.Contains(event.Error.Error(), "at capacity") {
+		t.Fatalf("event error = %v, want capacity message", event.Error)
+	}
+	if event.Metadata["codex_error_kind"] != "capacity" {
+		t.Fatalf("error kind = %#v, want capacity", event.Metadata["codex_error_kind"])
+	}
+	if event.Metadata["retryable"] != true {
+		t.Fatalf("retryable = %#v, want true", event.Metadata["retryable"])
+	}
+	select {
+	case extra := <-s.events:
+		t.Fatalf("unexpected extra event after failed turn: %#v", extra)
+	default:
+	}
+}
+
+func TestNewAppServerAgentError_UsesAdditionalDetailsFallback(t *testing.T) {
+	details := "request failed before a primary message was provided"
+	err := newAppServerAgentError(&appServerTurnFailure{AdditionalDetails: &details})
+	if err == nil || err.Error() != details {
+		t.Fatalf("newAppServerAgentError() = %v, want %q", err, details)
+	}
+}
+
+func TestAppServerSession_ErrorNotificationHonorsWillRetryAndDoesNotDuplicateTerminalError(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 3)}
+	s.stateMu.Lock()
+	s.currentTurn = "turn-1"
+	s.stateMu.Unlock()
+
+	retrying := json.RawMessage(`{
+		"threadId":"thread-1",
+		"turnId":"turn-1",
+		"willRetry":true,
+		"error":{"message":"temporary disconnect","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":503}}}
+	}`)
+	s.handleNotification("error", retrying)
+	select {
+	case event := <-s.events:
+		t.Fatalf("retrying notification emitted terminal event: %#v", event)
+	default:
+	}
+
+	terminal := json.RawMessage(`{
+		"threadId":"thread-1",
+		"turnId":"turn-1",
+		"willRetry":false,
+		"error":{"message":"Selected model is at capacity. Please try a different model.","codexErrorInfo":"serverOverloaded"}
+	}`)
+	s.handleNotification("error", terminal)
+	select {
+	case event := <-s.events:
+		t.Fatalf("terminal notification completed the turn early: %#v", event)
+	default:
+	}
+
+	s.handleNotification("turn/completed", json.RawMessage(`{
+		"threadId":"thread-1",
+		"turn":{"id":"turn-1","status":"failed","items":[],"error":null}
+	}`))
+	first := <-s.events
+	if first.Type != core.EventError || first.Metadata["codex_error_kind"] != "capacity" {
+		t.Fatalf("terminal event = %#v", first)
+	}
+	select {
+	case extra := <-s.events:
+		t.Fatalf("terminal error emitted twice: %#v", extra)
+	default:
+	}
+}
+
+func TestAppServerSession_InterruptedTurnIsNotReportedAsSuccessText(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 2)}
+	s.stateMu.Lock()
+	s.currentTurn = "turn-1"
+	s.pendingMsgs = []string{"partial answer"}
+	s.stateMu.Unlock()
+
+	s.handleNotification("turn/completed", json.RawMessage(`{
+		"threadId":"thread-1",
+		"turn":{"id":"turn-1","status":"interrupted","items":[],"error":null}
+	}`))
+	event := <-s.events
+	if event.Type != core.EventResult || event.Metadata["interrupted"] != true {
+		t.Fatalf("interrupted event = %#v", event)
+	}
+	select {
+	case extra := <-s.events:
+		t.Fatalf("interrupted turn leaked partial text: %#v", extra)
+	default:
+	}
+}
+
+func TestAppServerSession_CancelTurnSendsProtocolInterrupt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stdin := &lockedWriteCloser{}
+	s := &appServerSession{
+		ctx:     ctx,
+		cancel:  cancel,
+		stdin:   stdin,
+		pending: make(map[int64]chan rpcResponseEnvelope),
+	}
+	s.alive.Store(true)
+	s.threadID.Store("thread-1")
+	s.stateMu.Lock()
+	s.currentTurn = "turn-1"
+	s.stateMu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- s.CancelTurn() }()
+	line := waitForWrittenJSONLine(t, stdin)
+	var request struct {
+		ID     int64          `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(line), &request); err != nil {
+		t.Fatalf("decode interrupt request: %v", err)
+	}
+	if request.Method != "turn/interrupt" {
+		t.Fatalf("method = %q, want turn/interrupt", request.Method)
+	}
+	if request.Params["threadId"] != "thread-1" || request.Params["turnId"] != "turn-1" {
+		t.Fatalf("params = %#v", request.Params)
+	}
+	s.handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{}`)})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CancelTurn() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CancelTurn() did not return after interrupt response")
+	}
+}
+
+func TestAppServerSession_EmitDoesNotDropTerminalEventWhenBufferIsFull(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &appServerSession{ctx: ctx, events: make(chan core.Event, 1)}
+	s.events <- core.Event{Type: core.EventThinking, Content: "queued"}
+
+	done := make(chan struct{})
+	go func() {
+		s.emit(core.Event{Type: core.EventError, Error: errors.New("terminal")})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("terminal emit returned while the full buffer was not drained")
+	case <-time.After(20 * time.Millisecond):
+	}
+	<-s.events
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("terminal emit did not unblock after buffer drain")
+	}
+	if event := <-s.events; event.Type != core.EventError {
+		t.Fatalf("buffered event type = %s, want error", event.Type)
 	}
 }
 
@@ -349,6 +641,8 @@ var _ interface {
 var _ interface {
 	GetContextUsage() *core.ContextUsage
 } = (*appServerSession)(nil)
+
+var _ core.AgentSessionCanceller = (*appServerSession)(nil)
 
 type lockedWriteCloser struct {
 	mu  sync.Mutex

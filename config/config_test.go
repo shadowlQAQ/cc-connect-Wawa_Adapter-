@@ -566,6 +566,9 @@ func TestValidateProjectDisplayConfig(t *testing.T) {
 func TestLoad_DefaultsDataDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", dir)
+	}
 
 	cfgPath := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(cfgPath, []byte(baseConfigTOML), 0o644); err != nil {
@@ -1751,6 +1754,32 @@ func TestLoad_RejectsNegativeAgentSessionIdleTimeoutMins(t *testing.T) {
 	}
 }
 
+func TestLoad_ParsesProjectTurnBudgets(t *testing.T) {
+	configPath := writeConfigFixture(t, projectWithTurnBudgetsFixture)
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	project := cfg.Projects[0]
+	if project.MaxTurnTimeMins == nil || *project.MaxTurnTimeMins != 12 {
+		t.Fatalf("project max_turn_time_mins = %v, want 12", project.MaxTurnTimeMins)
+	}
+	if project.MaxToolCallsPerTurn == nil || *project.MaxToolCallsPerTurn != 24 {
+		t.Fatalf("project max_tool_calls_per_turn = %v, want 24", project.MaxToolCallsPerTurn)
+	}
+}
+
+func TestLoad_RejectsNegativeProjectTurnBudget(t *testing.T) {
+	configPath := writeConfigFixture(t, projectWithNegativeTurnBudgetFixture)
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for negative max_tool_calls_per_turn")
+	}
+	if !strings.Contains(err.Error(), "max_tool_calls_per_turn") {
+		t.Fatalf("error = %q, want max_tool_calls_per_turn validation", err.Error())
+	}
+}
+
 func TestLoad_ParsesRunAsUser(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("run_as_user is only supported on Linux/macOS")
@@ -2208,6 +2237,43 @@ type = "codex"
 
 [projects.agent.options]
 work_dir = "/tmp/beta"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`
+
+const projectWithTurnBudgetsFixture = `
+[[projects]]
+name = "legal"
+max_turn_time_mins = 12
+max_tool_calls_per_turn = 24
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/legal"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`
+
+const projectWithNegativeTurnBudgetFixture = `
+[[projects]]
+name = "legal"
+max_tool_calls_per_turn = -1
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/legal"
 
 [[projects.platforms]]
 type = "telegram"

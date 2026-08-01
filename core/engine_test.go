@@ -11000,6 +11000,165 @@ func TestEventIdleTimeout_DisabledWhenZero(t *testing.T) {
 	}
 }
 
+type turnCancellingSession struct {
+	*controllableAgentSession
+	cancelCalls atomic.Int32
+}
+
+func (s *turnCancellingSession) CancelTurn() error {
+	s.cancelCalls.Add(1)
+	s.events <- Event{
+		Type:     EventResult,
+		Done:     true,
+		Metadata: map[string]any{"interrupted": true},
+	}
+	return nil
+}
+
+func TestMaxTurnTime_InterruptsAndPreservesCancellableSession(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := &turnCancellingSession{controllableAgentSession: newControllableSession("turn-budget")}
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetEventIdleTimeout(0)
+	e.SetMaxTurnTime(30 * time.Millisecond)
+
+	key := "test:turn-budget"
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	session := e.sessions.GetOrCreateActive(key)
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "", time.Now(), nil, nil, "ctx")
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processInteractiveEvents did not return after max turn interrupt")
+	}
+	if got := sess.cancelCalls.Load(); got != 1 {
+		t.Fatalf("CancelTurn calls = %d, want 1", got)
+	}
+	if !sess.Alive() {
+		t.Fatal("cancellable session was closed after turn budget interrupt")
+	}
+	e.interactiveMu.Lock()
+	preserved := e.interactiveStates[key] == state
+	e.interactiveMu.Unlock()
+	if !preserved {
+		t.Fatal("interactive state was removed after successful turn interrupt")
+	}
+	state.mu.Lock()
+	stopped := state.stopped
+	needsResync := state.eventsNeedResync
+	state.mu.Unlock()
+	if stopped || needsResync {
+		t.Fatalf("preserved state stopped=%v eventsNeedResync=%v, want both false", stopped, needsResync)
+	}
+}
+
+func TestMaxToolCallsPerTurn_InterruptsAtConfiguredLimit(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := &turnCancellingSession{controllableAgentSession: newControllableSession("tool-budget")}
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetEventIdleTimeout(0)
+	e.SetMaxToolCallsPerTurn(2)
+
+	key := "test:tool-budget"
+	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, e.sessions.GetOrCreateActive(key), e.sessions, key, "", time.Now(), nil, nil, "ctx")
+		close(done)
+	}()
+	sess.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "first"}
+	sess.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "second"}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processInteractiveEvents did not return after tool budget interrupt")
+	}
+	if got := sess.cancelCalls.Load(); got != 1 {
+		t.Fatalf("CancelTurn calls = %d, want 1", got)
+	}
+	if !sess.Alive() {
+		t.Fatal("cancellable session was closed after tool budget interrupt")
+	}
+	found := false
+	for _, message := range p.getSent() {
+		if strings.Contains(message, "tool-call limit (2)") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("tool budget message not sent: %v", p.getSent())
+	}
+}
+
+func TestCapacityError_PreservesModelAndSessionMessage(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newControllableSession("capacity-session")
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, "", LangChinese)
+	e.SetEventIdleTimeout(0)
+
+	key := "test:capacity"
+	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, e.sessions.GetOrCreateActive(key), e.sessions, key, "", time.Now(), nil, nil, "ctx")
+		close(done)
+	}()
+	sess.events <- Event{
+		Type:  EventError,
+		Error: errors.New("Selected model is at capacity. Please try a different model."),
+		Metadata: map[string]any{
+			"codex_error_kind": "capacity",
+			"retryable":        true,
+		},
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processInteractiveEvents did not return after capacity error")
+	}
+	if !sess.Alive() {
+		t.Fatal("capacity error closed a live session")
+	}
+	want := e.i18n.T(MsgModelCapacityPreserved)
+	found := false
+	for _, message := range p.getSent() {
+		if message == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("capacity preservation message not sent; sent=%v want=%q", p.getSent(), want)
+	}
+}
+
 // --- 3. /shell command ---
 
 func TestCmdShell_BlockedWithoutAdmin(t *testing.T) {
@@ -11140,7 +11299,10 @@ func TestCmdShell_MultiWorkspaceIgnoresMissingSharedBinding(t *testing.T) {
 	}
 	e.cmdShell(p, msg, "/shell pwd")
 
-	deadline := time.Now().Add(2 * time.Second)
+	// PowerShell startup can approach two seconds on a busy Windows host.
+	// Leave enough headroom so the assertion tests workspace selection rather
+	// than process startup timing.
+	deadline := time.Now().Add(10 * time.Second)
 	// Normalize both the expected and missing paths to handle macOS symlink
 	// resolution (e.g. /var/folders/ -> /private/var/folders/). Then check
 	// that the shell output contains the resolved expected path and does NOT
@@ -11149,11 +11311,9 @@ func TestCmdShell_MultiWorkspaceIgnoresMissingSharedBinding(t *testing.T) {
 	missingResolved := normalizeWorkspacePath(missingDir)
 	for {
 		sent := p.getSent()
-		if len(sent) > 0 {
-			// With streaming progress, the final result is the last sent message
-			output := sent[len(sent)-1]
+		for _, output := range sent {
 			if !strings.Contains(output, agent.workDir) && !strings.Contains(output, expectedResolved) {
-				t.Fatalf("expected shell output to fall back to agent work dir %q (resolved %q), got %q", agent.workDir, expectedResolved, output)
+				continue
 			}
 			if strings.Contains(output, missingDir) || strings.Contains(output, missingResolved) {
 				t.Fatalf("expected shell output to ignore missing shared workspace %q, got %q", missingDir, output)
@@ -11161,7 +11321,7 @@ func TestCmdShell_MultiWorkspaceIgnoresMissingSharedBinding(t *testing.T) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for shell response")
+			t.Fatalf("timed out waiting for shell response in agent work dir %q; sent=%v", agent.workDir, sent)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

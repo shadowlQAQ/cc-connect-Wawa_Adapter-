@@ -23,6 +23,26 @@ func TestNormalizeReasoningEffort_RejectsMinimal(t *testing.T) {
 	}
 }
 
+func TestPositiveIntOption_AcceptsTOMLAndJSONNumbers(t *testing.T) {
+	for _, value := range []any{int64(2), float64(3), 4} {
+		got, err := positiveIntOption(map[string]any{"limit": value}, "limit")
+		if err != nil {
+			t.Fatalf("positiveIntOption(%T(%v)) error = %v", value, value, err)
+		}
+		if got <= 0 {
+			t.Fatalf("positiveIntOption(%T(%v)) = %d", value, value, got)
+		}
+	}
+}
+
+func TestPositiveIntOption_RejectsInvalidValues(t *testing.T) {
+	for _, value := range []any{int64(0), int64(-1), 1.5, "2"} {
+		if _, err := positiveIntOption(map[string]any{"limit": value}, "limit"); err == nil {
+			t.Fatalf("positiveIntOption(%T(%v)) returned nil error", value, value)
+		}
+	}
+}
+
 func TestAvailableReasoningEfforts_ExcludesMinimal(t *testing.T) {
 	agent := &Agent{}
 	got := agent.AvailableReasoningEfforts()

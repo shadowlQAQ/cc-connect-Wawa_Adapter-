@@ -88,31 +88,32 @@ type Config struct {
 	AttachmentSend string `toml:"attachment_send"`
 	// Quiet is legacy: when true and [display] does not set thinking_messages / tool_messages,
 	// engines behave as if those flags were false. Per-project quiet overrides when set.
-	Quiet              *bool                   `toml:"quiet,omitempty"`
-	Providers          []ProviderConfig        `toml:"providers"`                      // global shared providers
-	ProviderPresetsURL string                  `toml:"provider_presets_url,omitempty"` // remote JSON URL for provider presets
-	Projects           []ProjectConfig         `toml:"projects"`
-	Commands           []CommandConfig         `toml:"commands"`     // global custom slash commands
-	Aliases            []AliasConfig           `toml:"aliases"`      // global command aliases
-	BannedWords        []string                `toml:"banned_words"` // messages containing any of these words are blocked
-	Log                LogConfig               `toml:"log"`
-	Language           string                  `toml:"language"` // "en" or "zh", default is "en"
-	Speech             SpeechConfig            `toml:"speech"`
-	TTS                TTSConfig               `toml:"tts"`
-	Display            DisplayConfig           `toml:"display"`
-	StreamPreview      StreamPreviewConfig     `toml:"stream_preview"`      // real-time streaming preview
-	InstantReply       InstantReplyConfig      `toml:"instant_reply"`       // immediate confirmation reply
-	RateLimit          RateLimitConfig         `toml:"rate_limit"`          // per-session rate limiting
-	OutgoingRateLimit  OutgoingRateLimitConfig `toml:"outgoing_rate_limit"` // outgoing message throttling
-	Relay              RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
-	Cron               CronConfig              `toml:"cron"`
-	Queue              QueueConfig             `toml:"queue"`
-	Webhook            WebhookConfig           `toml:"webhook"`
-	Bridge             BridgeConfig            `toml:"bridge"`
-	Management         ManagementConfig        `toml:"management"`
-	Hooks              []HookConfig            `toml:"hooks"`
-	IdleTimeoutMins    *int                    `toml:"idle_timeout_mins,omitempty"`  // max minutes between consecutive agent events; 0 = no timeout; default 120
-	MaxTurnTimeMins    *int                    `toml:"max_turn_time_mins,omitempty"` // absolute wall-clock cap per turn in minutes; 0 = disabled (default)
+	Quiet               *bool                   `toml:"quiet,omitempty"`
+	Providers           []ProviderConfig        `toml:"providers"`                      // global shared providers
+	ProviderPresetsURL  string                  `toml:"provider_presets_url,omitempty"` // remote JSON URL for provider presets
+	Projects            []ProjectConfig         `toml:"projects"`
+	Commands            []CommandConfig         `toml:"commands"`     // global custom slash commands
+	Aliases             []AliasConfig           `toml:"aliases"`      // global command aliases
+	BannedWords         []string                `toml:"banned_words"` // messages containing any of these words are blocked
+	Log                 LogConfig               `toml:"log"`
+	Language            string                  `toml:"language"` // "en" or "zh", default is "en"
+	Speech              SpeechConfig            `toml:"speech"`
+	TTS                 TTSConfig               `toml:"tts"`
+	Display             DisplayConfig           `toml:"display"`
+	StreamPreview       StreamPreviewConfig     `toml:"stream_preview"`      // real-time streaming preview
+	InstantReply        InstantReplyConfig      `toml:"instant_reply"`       // immediate confirmation reply
+	RateLimit           RateLimitConfig         `toml:"rate_limit"`          // per-session rate limiting
+	OutgoingRateLimit   OutgoingRateLimitConfig `toml:"outgoing_rate_limit"` // outgoing message throttling
+	Relay               RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
+	Cron                CronConfig              `toml:"cron"`
+	Queue               QueueConfig             `toml:"queue"`
+	Webhook             WebhookConfig           `toml:"webhook"`
+	Bridge              BridgeConfig            `toml:"bridge"`
+	Management          ManagementConfig        `toml:"management"`
+	Hooks               []HookConfig            `toml:"hooks"`
+	IdleTimeoutMins     *int                    `toml:"idle_timeout_mins,omitempty"`  // max minutes between consecutive agent events; 0 = no timeout; default 120
+	MaxTurnTimeMins     *int                    `toml:"max_turn_time_mins,omitempty"` // absolute wall-clock cap per turn in minutes; 0 = disabled (default)
+	MaxToolCallsPerTurn *int                    `toml:"max_tool_calls_per_turn,omitempty"`
 	// WorkspaceIdleTimeoutMins controls the workspace idle reaper timeout
 	// (multi-workspace mode) for every engine in the process. 0 disables
 	// reaping. Default: 15 minutes. Defined as a top-level (process-global)
@@ -489,6 +490,10 @@ type ProjectConfig struct {
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
+	// MaxTurnTimeMins and MaxToolCallsPerTurn override the process-wide turn
+	// budget for this project. Zero disables the corresponding limit.
+	MaxTurnTimeMins     *int `toml:"max_turn_time_mins,omitempty"`
+	MaxToolCallsPerTurn *int `toml:"max_tool_calls_per_turn,omitempty"`
 	// RunAsUser, when set, causes the agent command for this project to be
 	// spawned under a different Unix user via `sudo -n -iu <user> --`. This
 	// provides OS-level file-system isolation from the supervisor user who
@@ -627,6 +632,7 @@ func load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	resolveEnvInConfig(cfg)
+	normalizeConfiguredPaths(cfg)
 	if cfg.DataDir == "" {
 		if home, err := os.UserHomeDir(); err == nil {
 			cfg.DataDir = filepath.Join(home, ".cc-connect")
@@ -640,6 +646,31 @@ func load(path string) (*Config, error) {
 	}
 	cfg.ResolveProviderRefs()
 	return cfg, nil
+}
+
+func normalizeConfiguredPaths(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	clean := func(value string) string {
+		if strings.TrimSpace(value) == "" {
+			return value
+		}
+		return filepath.Clean(filepath.FromSlash(value))
+	}
+	cfg.DataDir = clean(cfg.DataDir)
+	for i := range cfg.Projects {
+		project := &cfg.Projects[i]
+		project.BaseDir = clean(project.BaseDir)
+		if project.Agent.Options == nil {
+			continue
+		}
+		for _, key := range []string{"work_dir", "codex_home"} {
+			if value, ok := project.Agent.Options[key].(string); ok {
+				project.Agent.Options[key] = clean(value)
+			}
+		}
+	}
 }
 
 // LoadPermissive loads the config file and performs all validation except the
@@ -1015,6 +1046,12 @@ func (c *Config) validateInternal(permissive bool) error {
 	if c.Relay.TimeoutSecs != nil && *c.Relay.TimeoutSecs < 0 {
 		return fmt.Errorf("config: relay.timeout_secs must be >= 0")
 	}
+	if c.MaxTurnTimeMins != nil && *c.MaxTurnTimeMins < 0 {
+		return fmt.Errorf("config: max_turn_time_mins must be >= 0")
+	}
+	if c.MaxToolCallsPerTurn != nil && *c.MaxToolCallsPerTurn < 0 {
+		return fmt.Errorf("config: max_tool_calls_per_turn must be >= 0")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Relay.Visibility)) {
 	case "", "full", "summary", "none":
 	default:
@@ -1052,6 +1089,12 @@ func (c *Config) validateInternal(permissive bool) error {
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
+		}
+		if proj.MaxTurnTimeMins != nil && *proj.MaxTurnTimeMins < 0 {
+			return fmt.Errorf("config: %s.max_turn_time_mins must be >= 0", prefix)
+		}
+		if proj.MaxToolCallsPerTurn != nil && *proj.MaxToolCallsPerTurn < 0 {
+			return fmt.Errorf("config: %s.max_tool_calls_per_turn must be >= 0", prefix)
 		}
 		if err := validateRunAsUser(prefix, proj.RunAsUser); err != nil {
 			return err

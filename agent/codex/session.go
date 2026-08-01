@@ -120,8 +120,11 @@ func newCodexSession(ctx context.Context, cliBin string, cliExtraArgs []string, 
 // Otherwise uses `codex exec <prompt>` to start a new conversation.
 func (cs *codexSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(cs.workDir, messageID, files)
-		prompt = core.AppendFileRefs(prompt, filePaths)
+		stagedFiles, err := stageCodexFiles(cs.workDir, files)
+		if err != nil {
+			return fmt.Errorf("codexSession: %w", err)
+		}
+		prompt = appendCodexFileRefs(prompt, stagedFiles)
 	}
 	if !cs.alive.Load() {
 		return fmt.Errorf("session is closed")

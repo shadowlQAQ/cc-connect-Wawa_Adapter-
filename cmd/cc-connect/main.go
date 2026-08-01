@@ -701,9 +701,20 @@ func main() {
 			}
 		}
 
-		// Wire max turn time (absolute per-turn wall-clock cap; 0 = disabled)
-		if cfg.MaxTurnTimeMins != nil && *cfg.MaxTurnTimeMins > 0 {
-			engine.SetMaxTurnTime(time.Duration(*cfg.MaxTurnTimeMins) * time.Minute)
+		// Wire project turn budgets. Project values override process defaults.
+		maxTurnTimeMins := cfg.MaxTurnTimeMins
+		if proj.MaxTurnTimeMins != nil {
+			maxTurnTimeMins = proj.MaxTurnTimeMins
+		}
+		if maxTurnTimeMins != nil {
+			engine.SetMaxTurnTime(time.Duration(*maxTurnTimeMins) * time.Minute)
+		}
+		maxToolCalls := cfg.MaxToolCallsPerTurn
+		if proj.MaxToolCallsPerTurn != nil {
+			maxToolCalls = proj.MaxToolCallsPerTurn
+		}
+		if maxToolCalls != nil {
+			engine.SetMaxToolCallsPerTurn(*maxToolCalls)
 		}
 
 		// Wire queue depth
@@ -1763,6 +1774,25 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		// A reload may remove this option after timers were scheduled; reset
 		// explicitly so those stale idle-close timers cannot fire later.
 		engine.SetAgentSessionIdleTimeout(0)
+	}
+
+	maxTurnTimeMins := cfg.MaxTurnTimeMins
+	if proj.MaxTurnTimeMins != nil {
+		maxTurnTimeMins = proj.MaxTurnTimeMins
+	}
+	if maxTurnTimeMins == nil {
+		engine.SetMaxTurnTime(0)
+	} else {
+		engine.SetMaxTurnTime(time.Duration(*maxTurnTimeMins) * time.Minute)
+	}
+	maxToolCalls := cfg.MaxToolCallsPerTurn
+	if proj.MaxToolCallsPerTurn != nil {
+		maxToolCalls = proj.MaxToolCallsPerTurn
+	}
+	if maxToolCalls == nil {
+		engine.SetMaxToolCallsPerTurn(0)
+	} else {
+		engine.SetMaxToolCallsPerTurn(*maxToolCalls)
 	}
 
 	// Reload instant reply

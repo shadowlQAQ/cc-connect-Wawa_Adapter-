@@ -157,6 +157,12 @@ level = "info" # debug, info, warn, error
 # 推荐值：30–60。默认 0（禁用）。
 # max_turn_time_mins = 0  # default: disabled / 默认禁用
 
+# Maximum number of tool calls that may start in one agent turn. The turn is
+# interrupted at the limit and a cancellable agent session remains reusable.
+# Set to 0 to disable. Both max_turn_time_mins and this limit may also be set
+# on an individual [[projects]] entry, overriding the process-wide defaults.
+# max_tool_calls_per_turn = 0  # default: disabled
+
 # Auto-reset the active session after the user has been inactive for a while.
 # Unlike idle_timeout_mins, this does not detect stuck agent execution. It
 # rotates to a fresh cc-connect session when the user comes back after being idle.
@@ -1570,6 +1576,12 @@ app_secret = "your-feishu-app-secret"
 # reasoning_effort = "high"  # "minimal" | "low" | "medium" | "high" | "xhigh"
 #
 # Optional: project system prompt / 可选：项目系统提示
+# Optional app-server collaboration limits. These map to Codex's native
+# agents.max_threads and agents.max_depth settings. For a primary agent plus
+# one mandatory reviewer subagent, use 2 threads and depth 1.
+# max_agent_threads = 2
+# max_agent_depth = 1
+#
 # Codex has no native system-prompt flag, so cc-connect injects this as a
 # preamble prepended to your first message of each new session (resumed
 # sessions are not re-injected).
