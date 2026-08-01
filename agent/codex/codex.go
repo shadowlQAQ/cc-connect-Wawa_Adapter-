@@ -42,6 +42,8 @@ type Agent struct {
 	codexHome       string
 	systemPrompt    string
 	appendPrompt    string
+	maxAgentThreads int
+	maxAgentDepth   int
 	cmd             string   // CLI binary name, default "codex"
 	cliExtraArgs    []string // extra args parsed from cmd after the binary
 	providers       []core.ProviderConfig
@@ -64,6 +66,14 @@ func New(opts map[string]any) (core.Agent, error) {
 	codexHome, _ := opts["codex_home"].(string)
 	systemPrompt, _ := opts["system_prompt"].(string)
 	appendPrompt, _ := opts["append_system_prompt"].(string)
+	maxAgentThreads, err := positiveIntOption(opts, "max_agent_threads")
+	if err != nil {
+		return nil, err
+	}
+	maxAgentDepth, err := positiveIntOption(opts, "max_agent_depth")
+	if err != nil {
+		return nil, err
+	}
 	mode = normalizeMode(mode)
 	backend = normalizeBackend(backend)
 	appServerURL = normalizeAppServerURL(appServerURL)
@@ -101,11 +111,40 @@ func New(opts map[string]any) (core.Agent, error) {
 		codexHome:       strings.TrimSpace(codexHome),
 		systemPrompt:    strings.TrimSpace(systemPrompt),
 		appendPrompt:    strings.TrimSpace(appendPrompt),
+		maxAgentThreads: maxAgentThreads,
+		maxAgentDepth:   maxAgentDepth,
 		cmd:             cmd,
 		cliExtraArgs:    cliExtraArgs,
 		configEnv:       configEnv,
 		activeIdx:       -1,
 	}, nil
+}
+
+func positiveIntOption(opts map[string]any, key string) (int, error) {
+	value, exists := opts[key]
+	if !exists || value == nil {
+		return 0, nil
+	}
+	var n int
+	switch value := value.(type) {
+	case int:
+		n = value
+	case int32:
+		n = int(value)
+	case int64:
+		n = int(value)
+	case float64:
+		n = int(value)
+		if float64(n) != value {
+			return 0, fmt.Errorf("codex: %s must be an integer", key)
+		}
+	default:
+		return 0, fmt.Errorf("codex: %s must be an integer", key)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("codex: %s must be greater than zero", key)
+	}
+	return n, nil
 }
 
 func normalizeBackend(raw string) string {
@@ -120,7 +159,7 @@ func normalizeBackend(raw string) string {
 func normalizeAppServerURL(raw string) string {
 	url := strings.TrimSpace(raw)
 	if url == "" {
-		return "ws://127.0.0.1:3845"
+		return "stdio://"
 	}
 	if strings.EqualFold(url, "stdio") {
 		return "stdio://"
@@ -311,7 +350,6 @@ func readCodexCachedModels() []core.ModelOption {
 	return parseCodexModelsJSON(b)
 }
 
-
 // parseCodexModelsJSON parses a Codex models JSON file (model_catalog.json
 // or models_cache.json) into a deduplicated, filtered slice of ModelOption.
 // It is shared by readCodexCachedModels and readCodexModelCatalog.
@@ -356,7 +394,6 @@ func parseCodexModelsJSON(data []byte) []core.ModelOption {
 	}
 	return models
 }
-
 
 // readCodexModelCatalog reads $CODEX_HOME/config.toml to find the
 // model_catalog_json setting, then reads and parses that JSON file.
@@ -429,6 +466,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	codexHome := a.codexHome
 	systemPrompt := a.systemPrompt
 	appendPrompt := a.appendPrompt
+	maxAgentThreads := a.maxAgentThreads
+	maxAgentDepth := a.maxAgentDepth
 	cliBin := a.cmd
 	cliExtraArgs := a.cliExtraArgs
 	workDir := a.workDir
@@ -459,7 +498,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 
 	if backend == "app_server" {
-		return newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt)
+		return newAppServerSession(ctx, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt, maxAgentThreads, maxAgentDepth)
 	}
 	if codexHome != "" {
 		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
@@ -529,6 +568,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.codexHome != "" {
 		opts["codex_home"] = a.codexHome
+	}
+	if a.maxAgentThreads > 0 {
+		opts["max_agent_threads"] = a.maxAgentThreads
+	}
+	if a.maxAgentDepth > 0 {
+		opts["max_agent_depth"] = a.maxAgentDepth
 	}
 	return opts
 }

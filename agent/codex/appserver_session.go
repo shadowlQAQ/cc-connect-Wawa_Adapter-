@@ -67,11 +67,9 @@ type turnStartResponse struct {
 type turnNotification struct {
 	ThreadID string `json:"threadId"`
 	Turn     struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		ID     string                `json:"id"`
+		Status string                `json:"status"`
+		Error  *appServerTurnFailure `json:"error"`
 	} `json:"turn"`
 }
 
@@ -81,8 +79,100 @@ type itemNotification struct {
 	Item     map[string]any `json:"item"`
 }
 
+type appServerTurnFailure struct {
+	Message           string          `json:"message"`
+	AdditionalDetails *string         `json:"additionalDetails"`
+	CodexErrorInfo    json.RawMessage `json:"codexErrorInfo"`
+}
+
 type errorNotification struct {
+	ThreadID  string                `json:"threadId"`
+	TurnID    string                `json:"turnId"`
+	Error     *appServerTurnFailure `json:"error"`
+	WillRetry bool                  `json:"willRetry"`
+
+	// Message is retained for compatibility with older app-server builds.
 	Message string `json:"message"`
+}
+
+type appServerAgentError struct {
+	message   string
+	kind      string
+	retryable bool
+}
+
+func (e *appServerAgentError) Error() string { return e.message }
+
+func newAppServerAgentError(failure *appServerTurnFailure) *appServerAgentError {
+	if failure == nil {
+		return nil
+	}
+	message := strings.TrimSpace(failure.Message)
+	if message == "" && failure.AdditionalDetails != nil {
+		message = strings.TrimSpace(*failure.AdditionalDetails)
+	}
+	if message == "" {
+		return nil
+	}
+	kind := appServerErrorKind(failure.CodexErrorInfo, message)
+	return &appServerAgentError{
+		message:   message,
+		kind:      kind,
+		retryable: kind == "capacity" || kind == "server_overloaded" || kind == "connection",
+	}
+}
+
+func appServerErrorKind(info json.RawMessage, message string) string {
+	var name string
+	if len(info) > 0 && string(info) != "null" {
+		if err := json.Unmarshal(info, &name); err != nil {
+			var details map[string]json.RawMessage
+			if json.Unmarshal(info, &details) == nil {
+				for key := range details {
+					name = key
+					break
+				}
+			}
+		}
+	}
+
+	switch name {
+	case "serverOverloaded":
+		if isCapacityMessage(message) {
+			return "capacity"
+		}
+		return "server_overloaded"
+	case "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts":
+		return "connection"
+	case "contextWindowExceeded":
+		return "context_window"
+	case "sessionBudgetExceeded":
+		return "session_budget"
+	case "usageLimitExceeded":
+		return "usage_limit"
+	case "unauthorized":
+		return "unauthorized"
+	case "badRequest":
+		return "bad_request"
+	case "sandboxError":
+		return "sandbox"
+	case "internalServerError":
+		return "internal_server"
+	}
+	if isCapacityMessage(message) {
+		return "capacity"
+	}
+	if name != "" {
+		return name
+	}
+	return "other"
+}
+
+func isCapacityMessage(message string) bool {
+	message = strings.ToLower(message)
+	return strings.Contains(message, "at capacity") ||
+		strings.Contains(message, "model capacity") ||
+		strings.Contains(message, "capacity. please try")
 }
 
 type appServerRateLimitsResponse struct {
@@ -141,16 +231,18 @@ type appServerRequestUserInputAnswer struct {
 }
 
 type appServerSession struct {
-	url            string
-	workDir        string
-	model          string
-	effort         string
-	mode           string
-	baseURL        string
-	modelProvider  string
-	extraEnv       []string
-	codexHome      string
-	promptPreamble string
+	url             string
+	workDir         string
+	model           string
+	effort          string
+	mode            string
+	baseURL         string
+	modelProvider   string
+	extraEnv        []string
+	codexHome       string
+	promptPreamble  string
+	maxAgentThreads int
+	maxAgentDepth   int
 
 	events chan core.Event
 
@@ -180,6 +272,7 @@ type appServerSession struct {
 	pendingMsgs  []string
 	currentTurn  string
 	preambleSent bool
+	terminalErr  error
 
 	runtimeMu sync.RWMutex
 	usage     *core.UsageReport
@@ -191,7 +284,7 @@ const (
 	appServerUsageRefreshTimeout = 1500 * time.Millisecond
 )
 
-func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string) (*appServerSession, error) {
+func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, maxAgentThreads, maxAgentDepth int) (*appServerSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
 		url:              url,
@@ -204,7 +297,9 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 		extraEnv:         append([]string(nil), extraEnv...),
 		codexHome:        strings.TrimSpace(codexHome),
 		promptPreamble:   buildCodexPromptPreamble(systemPrompt, appendPrompt),
-		events:           make(chan core.Event, 128),
+		maxAgentThreads:  maxAgentThreads,
+		maxAgentDepth:    maxAgentDepth,
+		events:           make(chan core.Event, 2048),
 		ctx:              sessionCtx,
 		cancel:           cancel,
 		pending:          make(map[int64]chan rpcResponseEnvelope),
@@ -235,22 +330,7 @@ func newAppServerSession(ctx context.Context, url, workDir, model, effort, mode,
 }
 
 func (s *appServerSession) connect() error {
-	args := []string{"app-server"}
-	if strings.TrimSpace(s.url) != "" {
-		args = append(args, "--listen", strings.TrimSpace(s.url))
-	}
-	if model := strings.TrimSpace(s.model); model != "" {
-		args = append(args, "-c", fmt.Sprintf("model=%q", model))
-	}
-	if effort := strings.TrimSpace(s.effort); effort != "" {
-		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
-	}
-	if provider := strings.TrimSpace(s.modelProvider); provider != "" {
-		args = append(args, "-c", fmt.Sprintf("model_provider=%q", provider))
-	}
-	if baseURL := strings.TrimSpace(s.baseURL); baseURL != "" {
-		args = append(args, "-c", fmt.Sprintf("openai_base_url=%q", baseURL))
-	}
+	args := s.commandArgs()
 	cmd := exec.CommandContext(s.ctx, "codex", args...)
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)
@@ -289,6 +369,32 @@ func (s *appServerSession) connect() error {
 	go s.stderrLoop(stderr)
 	go s.waitLoop()
 	return nil
+}
+
+func (s *appServerSession) commandArgs() []string {
+	args := []string{"app-server"}
+	if strings.TrimSpace(s.url) != "" {
+		args = append(args, "--listen", strings.TrimSpace(s.url))
+	}
+	if model := strings.TrimSpace(s.model); model != "" {
+		args = append(args, "-c", fmt.Sprintf("model=%q", model))
+	}
+	if effort := strings.TrimSpace(s.effort); effort != "" {
+		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
+	}
+	if provider := strings.TrimSpace(s.modelProvider); provider != "" {
+		args = append(args, "-c", fmt.Sprintf("model_provider=%q", provider))
+	}
+	if baseURL := strings.TrimSpace(s.baseURL); baseURL != "" {
+		args = append(args, "-c", fmt.Sprintf("openai_base_url=%q", baseURL))
+	}
+	if s.maxAgentThreads > 0 {
+		args = append(args, "-c", fmt.Sprintf("agents.max_threads=%d", s.maxAgentThreads))
+	}
+	if s.maxAgentDepth > 0 {
+		args = append(args, "-c", fmt.Sprintf("agents.max_depth=%d", s.maxAgentDepth))
+	}
+	return args
 }
 
 func (s *appServerSession) initialize() error {
@@ -447,8 +553,11 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 	}
 
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, files)
-		prompt = core.AppendFileRefs(prompt, filePaths)
+		stagedFiles, err := stageCodexFiles(s.workDir, files)
+		if err != nil {
+			return fmt.Errorf("codex app-server: %w", err)
+		}
+		prompt = appendCodexFileRefs(prompt, stagedFiles)
 	}
 
 	prompt, imagePaths, err := s.stageImages(prompt, images)
@@ -506,6 +615,7 @@ func (s *appServerSession) Send(prompt string, images []core.ImageAttachment, fi
 	s.stateMu.Lock()
 	s.currentTurn = resp.Turn.ID
 	s.pendingMsgs = s.pendingMsgs[:0]
+	s.terminalErr = nil
 	s.stateMu.Unlock()
 
 	return nil
@@ -549,6 +659,34 @@ func (s *appServerSession) RespondPermission(requestID string, result core.Permi
 	select {
 	case ch <- result:
 	default:
+	}
+	return nil
+}
+
+// CancelTurn interrupts the active app-server turn while preserving the
+// thread and process for subsequent messages.
+func (s *appServerSession) CancelTurn() error {
+	if !s.alive.Load() {
+		return fmt.Errorf("codex app-server: session is closed")
+	}
+
+	s.stateMu.Lock()
+	turnID := s.currentTurn
+	s.stateMu.Unlock()
+	if turnID == "" {
+		return nil
+	}
+	threadID := s.CurrentSessionID()
+	if threadID == "" {
+		return fmt.Errorf("codex app-server: cannot interrupt turn without thread id")
+	}
+
+	var resp struct{}
+	if err := s.request("turn/interrupt", map[string]any{
+		"threadId": threadID,
+		"turnId":   turnID,
+	}, &resp); err != nil {
+		return fmt.Errorf("codex app-server turn/interrupt: %w", err)
 	}
 	return nil
 }
@@ -1107,6 +1245,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
 			s.pendingMsgs = s.pendingMsgs[:0]
+			s.terminalErr = nil
 			s.stateMu.Unlock()
 			s.storeContextUsage(nil)
 		}
@@ -1126,7 +1265,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	case "turn/completed":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
-			s.completeTurn()
+			s.finishTurn(notif.Turn.Status, newAppServerAgentError(notif.Turn.Error))
 		}
 
 	case "thread/status/changed":
@@ -1138,7 +1277,14 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 		}
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && notif.Status.Type == "idle" {
 			// In codex 0.125+, thread going idle signals turn completion.
-			s.completeTurn()
+			s.stateMu.Lock()
+			failed := s.terminalErr != nil
+			s.stateMu.Unlock()
+			if failed {
+				s.finishTurn("failed", nil)
+			} else {
+				s.finishTurn("completed", nil)
+			}
 		}
 
 	case "account/rateLimits/updated":
@@ -1155,8 +1301,22 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "error":
 		var notif errorNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && strings.TrimSpace(notif.Message) != "" {
-			s.emitError(fmt.Errorf("%s", notif.Message))
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			failure := notif.Error
+			if failure == nil && strings.TrimSpace(notif.Message) != "" {
+				failure = &appServerTurnFailure{Message: notif.Message}
+			}
+			agentErr := newAppServerAgentError(failure)
+			if agentErr == nil {
+				return
+			}
+			if notif.WillRetry {
+				slog.Warn("codex app-server: transient turn error; app-server will retry",
+					"thread_id", notif.ThreadID, "turn_id", notif.TurnID,
+					"kind", agentErr.kind, "error", agentErr)
+				return
+			}
+			s.recordTerminalError(agentErr)
 		}
 	}
 }
@@ -1195,6 +1355,16 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 
 	case "fileChange":
 		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Patch", ToolInput: appServerJSON(item["changes"])})
+
+	case "collabAgentToolCall":
+		tool, _ := item["tool"].(string)
+		input := ""
+		if prompt, _ := item["prompt"].(string); strings.TrimSpace(prompt) != "" {
+			input = prompt
+		} else if receivers, ok := item["receiverThreadIds"]; ok {
+			input = appServerJSON(receivers)
+		}
+		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Agent:" + tool, ToolInput: input})
 	}
 }
 
@@ -1271,6 +1441,22 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		s.emit(core.Event{
 			Type:        core.EventToolResult,
 			ToolName:    tool,
+			ToolResult:  truncate(strings.TrimSpace(result), 500),
+			ToolStatus:  strings.TrimSpace(status),
+			ToolSuccess: &success,
+		})
+
+	case "collabAgentToolCall":
+		tool, _ := item["tool"].(string)
+		status, _ := item["status"].(string)
+		success := appServerToolSuccess(status, nil)
+		result := appServerJSON(item["agentsStates"])
+		if result == "" || result == "null" {
+			result = appServerJSON(item["receiverThreadIds"])
+		}
+		s.emit(core.Event{
+			Type:        core.EventToolResult,
+			ToolName:    "Agent:" + tool,
 			ToolResult:  truncate(strings.TrimSpace(result), 500),
 			ToolStatus:  strings.TrimSpace(status),
 			ToolSuccess: &success,
@@ -1508,16 +1694,59 @@ func rpcIDToInt64(v any) (int64, bool) {
 	return 0, false
 }
 
-func (s *appServerSession) completeTurn() {
+func (s *appServerSession) finishTurn(status string, turnErr *appServerAgentError) {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = "completed"
+	}
+
 	s.stateMu.Lock()
 	if s.currentTurn == "" {
 		s.stateMu.Unlock()
 		return
 	}
 	s.currentTurn = ""
+	pending := append([]string(nil), s.pendingMsgs...)
+	s.pendingMsgs = s.pendingMsgs[:0]
+	if turnErr != nil {
+		s.terminalErr = turnErr
+	}
+	terminalErr := s.terminalErr
+	s.terminalErr = nil
 	s.stateMu.Unlock()
-	s.flushPendingAsText()
+
+	switch status {
+	case "failed":
+		if terminalErr == nil {
+			terminalErr = &appServerAgentError{message: "Codex turn failed without error details", kind: "other"}
+		}
+		s.emitError(terminalErr)
+		return
+	case "interrupted":
+		s.emit(core.Event{
+			Type:      core.EventResult,
+			SessionID: s.CurrentSessionID(),
+			Done:      true,
+			Metadata:  map[string]any{"interrupted": true},
+		})
+		return
+	}
+
+	for _, text := range pending {
+		if strings.TrimSpace(text) != "" {
+			s.emit(core.Event{Type: core.EventText, Content: text})
+		}
+	}
 	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
+}
+
+func (s *appServerSession) recordTerminalError(err *appServerAgentError) {
+	if err == nil {
+		return
+	}
+	s.stateMu.Lock()
+	s.terminalErr = err
+	s.stateMu.Unlock()
 }
 
 func (s *appServerSession) flushPendingAsThinking() {
@@ -1547,10 +1776,24 @@ func (s *appServerSession) flushPendingAsText() {
 }
 
 func (s *appServerSession) emit(event core.Event) {
+	// Reasoning updates are expendable under extreme backpressure. All other
+	// events, especially terminal errors/results and permission requests, must
+	// reach the engine or a Feishu conversation can remain stuck indefinitely.
+	if event.Type == core.EventThinking {
+		select {
+		case s.events <- event:
+		default:
+			slog.Warn("codex appserver: event channel full, dropping thinking event")
+		}
+		return
+	}
+	var done <-chan struct{}
+	if s.ctx != nil {
+		done = s.ctx.Done()
+	}
 	select {
 	case s.events <- event:
-	default:
-		slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
+	case <-done:
 	}
 }
 
@@ -1558,7 +1801,15 @@ func (s *appServerSession) emitError(err error) {
 	if err == nil {
 		return
 	}
-	s.emit(core.Event{Type: core.EventError, Error: err})
+	event := core.Event{Type: core.EventError, Error: err}
+	var appErr *appServerAgentError
+	if errors.As(err, &appErr) {
+		event.Metadata = map[string]any{
+			"codex_error_kind": appErr.kind,
+			"retryable":        appErr.retryable,
+		}
+	}
+	s.emit(event)
 }
 
 func (s *appServerSession) rejectPending(err error) {

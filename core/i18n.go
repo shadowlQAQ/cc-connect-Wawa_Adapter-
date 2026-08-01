@@ -378,31 +378,31 @@ const (
 	MsgCronIDLabel               MsgKey = "cron_id_label"
 	MsgCronFailedSuffix          MsgKey = "cron_failed_suffix"
 
-	MsgTimerNotAvailable  MsgKey = "timer_not_available"
-	MsgTimerUsage         MsgKey = "timer_usage"
-	MsgTimerAddUsage      MsgKey = "timer_add_usage"
-	MsgTimerAdded         MsgKey = "timer_added"
-	MsgTimerAddedExec     MsgKey = "timer_added_exec"
-	MsgTimerAddExecUsage  MsgKey = "timer_addexec_usage"
-	MsgTimerEmpty         MsgKey = "timer_empty"
-	MsgTimerListTitle     MsgKey = "timer_list_title"
-	MsgTimerListFooter    MsgKey = "timer_list_footer"
-	MsgTimerDelUsage      MsgKey = "timer_del_usage"
-	MsgTimerMuteUsage     MsgKey = "timer_mute_usage"
-	MsgTimerDeleted       MsgKey = "timer_deleted"
-	MsgTimerNotFound      MsgKey = "timer_not_found"
-	MsgTimerMuted         MsgKey = "timer_muted"
-	MsgTimerUnmuted       MsgKey = "timer_unmuted"
-	MsgTimerCardHint      MsgKey = "timer_card_hint"
-	MsgTimerBtnMute       MsgKey = "timer_btn_mute"
-	MsgTimerBtnUnmute     MsgKey = "timer_btn_unmute"
-	MsgTimerBtnDelete     MsgKey = "timer_btn_delete"
-	MsgTimerIDLabel       MsgKey = "timer_id_label"
-	MsgTimerScheduledLabel MsgKey = "timer_scheduled_label"
-	MsgTimerFailedSuffix  MsgKey = "timer_failed_suffix"
-	MsgCommandsTagAgent          MsgKey = "commands_tag_agent"
-	MsgCommandsTagShell          MsgKey = "commands_tag_shell"
-	MsgUpgradeTimeoutSuffix      MsgKey = "upgrade_timeout_suffix"
+	MsgTimerNotAvailable    MsgKey = "timer_not_available"
+	MsgTimerUsage           MsgKey = "timer_usage"
+	MsgTimerAddUsage        MsgKey = "timer_add_usage"
+	MsgTimerAdded           MsgKey = "timer_added"
+	MsgTimerAddedExec       MsgKey = "timer_added_exec"
+	MsgTimerAddExecUsage    MsgKey = "timer_addexec_usage"
+	MsgTimerEmpty           MsgKey = "timer_empty"
+	MsgTimerListTitle       MsgKey = "timer_list_title"
+	MsgTimerListFooter      MsgKey = "timer_list_footer"
+	MsgTimerDelUsage        MsgKey = "timer_del_usage"
+	MsgTimerMuteUsage       MsgKey = "timer_mute_usage"
+	MsgTimerDeleted         MsgKey = "timer_deleted"
+	MsgTimerNotFound        MsgKey = "timer_not_found"
+	MsgTimerMuted           MsgKey = "timer_muted"
+	MsgTimerUnmuted         MsgKey = "timer_unmuted"
+	MsgTimerCardHint        MsgKey = "timer_card_hint"
+	MsgTimerBtnMute         MsgKey = "timer_btn_mute"
+	MsgTimerBtnUnmute       MsgKey = "timer_btn_unmute"
+	MsgTimerBtnDelete       MsgKey = "timer_btn_delete"
+	MsgTimerIDLabel         MsgKey = "timer_id_label"
+	MsgTimerScheduledLabel  MsgKey = "timer_scheduled_label"
+	MsgTimerFailedSuffix    MsgKey = "timer_failed_suffix"
+	MsgCommandsTagAgent     MsgKey = "commands_tag_agent"
+	MsgCommandsTagShell     MsgKey = "commands_tag_shell"
+	MsgUpgradeTimeoutSuffix MsgKey = "upgrade_timeout_suffix"
 
 	MsgCronScheduleLabel MsgKey = "cron_schedule_label"
 	MsgCronNextRunLabel  MsgKey = "cron_next_run_label"
@@ -509,14 +509,16 @@ const (
 
 	MsgCommandTimeout MsgKey = "command_timeout"
 
-	MsgBannedWordBlocked MsgKey = "banned_word_blocked"
-	MsgCommandDisabled   MsgKey = "command_disabled"
-	MsgAdminRequired     MsgKey = "admin_required"
-	MsgRateLimited       MsgKey = "rate_limited"
-	MsgPsSent            MsgKey = "ps_sent"
-	MsgPsSendFailed      MsgKey = "ps_send_failed"
-	MsgPsEmpty           MsgKey = "ps_empty"
-	MsgPsNoSession       MsgKey = "ps_no_session"
+	MsgBannedWordBlocked      MsgKey = "banned_word_blocked"
+	MsgCommandDisabled        MsgKey = "command_disabled"
+	MsgAdminRequired          MsgKey = "admin_required"
+	MsgRateLimited            MsgKey = "rate_limited"
+	MsgTurnToolBudgetExceeded MsgKey = "turn_tool_budget_exceeded"
+	MsgModelCapacityPreserved MsgKey = "model_capacity_preserved"
+	MsgPsSent                 MsgKey = "ps_sent"
+	MsgPsSendFailed           MsgKey = "ps_send_failed"
+	MsgPsEmpty                MsgKey = "ps_empty"
+	MsgPsNoSession            MsgKey = "ps_no_session"
 
 	MsgWhoamiTitle     MsgKey = "whoami_title"
 	MsgWhoamiCardTitle MsgKey = "whoami_card_title"
@@ -799,6 +801,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "❌ 錯誤: %v",
 		LangJapanese:           "❌ エラー: %v",
 		LangSpanish:            "❌ Error: %v",
+	},
+	MsgTurnToolBudgetExceeded: {
+		LangEnglish:            "This turn reached the tool-call limit (%d) and was stopped.",
+		LangChinese:            "\u672c\u8f6e\u5de5\u5177\u8c03\u7528\u8fbe\u5230\u4e0a\u9650\uff08%d\uff09\uff0c\u5df2\u505c\u6b62\u3002",
+		LangTraditionalChinese: "\u672c\u8f2a\u5de5\u5177\u547c\u53eb\u9054\u5230\u4e0a\u9650\uff08%d\uff09\uff0c\u5df2\u505c\u6b62\u3002",
+		LangJapanese:           "\u3053\u306e\u30bf\u30fc\u30f3\u306e\u30c4\u30fc\u30eb\u547c\u3073\u51fa\u3057\u4e0a\u9650\uff08%d\uff09\u306b\u9054\u3057\u305f\u305f\u3081\u3001\u505c\u6b62\u3057\u307e\u3057\u305f\u3002",
+		LangSpanish:            "Este turno alcanzo el limite de llamadas a herramientas (%d) y se detuvo.",
+	},
+	MsgModelCapacityPreserved: {
+		LangEnglish:            "The selected model is temporarily at capacity. This turn stopped safely; the model and session were preserved. Please retry shortly.",
+		LangChinese:            "\u5f53\u524d\u6a21\u578b\u5bb9\u91cf\u6682\u65f6\u4e0d\u8db3\u3002\u672c\u8f6e\u5df2\u5b89\u5168\u505c\u6b62\uff0c\u6a21\u578b\u548c\u4f1a\u8bdd\u5747\u672a\u5207\u6362\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+		LangTraditionalChinese: "\u7576\u524d\u6a21\u578b\u5bb9\u91cf\u66ab\u6642\u4e0d\u8db3\u3002\u672c\u8f2a\u5df2\u5b89\u5168\u505c\u6b62\uff0c\u6a21\u578b\u548c\u6703\u8a71\u5747\u672a\u5207\u63db\uff0c\u8acb\u7a0d\u5f8c\u91cd\u8a66\u3002",
+		LangJapanese:           "\u9078\u629e\u4e2d\u306e\u30e2\u30c7\u30eb\u306f\u4e00\u6642\u7684\u306b\u5bb9\u91cf\u4e0a\u9650\u3067\u3059\u3002\u3053\u306e\u30bf\u30fc\u30f3\u306f\u5b89\u5168\u306b\u505c\u6b62\u3057\u3001\u30e2\u30c7\u30eb\u3068\u30bb\u30c3\u30b7\u30e7\u30f3\u306f\u4fdd\u6301\u3055\u308c\u307e\u3057\u305f\u3002\u5c11\u3057\u5f85\u3063\u3066\u518d\u8a66\u884c\u3057\u3066\u304f\u3060\u3055\u3044\u3002",
+		LangSpanish:            "El modelo seleccionado esta temporalmente al limite de capacidad. El turno se detuvo de forma segura; el modelo y la sesion se conservaron. Reintenta en breve.",
 	},
 	MsgBackgroundAutoDenied: {
 		LangEnglish:            "⚠️ Background task requested permission for `%s` but was auto-denied (no active user turn). Send a message or use `/yolo` to approve future requests.",

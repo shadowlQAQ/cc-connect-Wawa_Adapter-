@@ -386,6 +386,7 @@ type Engine struct {
 	relayManager      *RelayManager
 	eventIdleTimeout  time.Duration
 	maxTurnTime       time.Duration // absolute wall-clock cap per turn (0 = disabled)
+	maxToolCalls      int           // maximum tool starts per turn (0 = disabled)
 	maxQueuedMessages int
 	dirHistory        *DirHistory
 	baseWorkDir       string
@@ -1269,6 +1270,69 @@ func (e *Engine) SetStreamPreviewCfg(cfg StreamPreviewCfg) {
 // periodic tool events keep the idle timer alive indefinitely; the turn timer caps them.
 func (e *Engine) SetMaxTurnTime(d time.Duration) {
 	e.maxTurnTime = d
+}
+
+// SetMaxToolCallsPerTurn caps the number of tool invocations that may start in
+// one turn. A value of 0 disables the cap.
+func (e *Engine) SetMaxToolCallsPerTurn(n int) {
+	if n < 0 {
+		n = 0
+	}
+	e.maxToolCalls = n
+}
+
+func (e *Engine) interruptTurnForBudget(state *interactiveState, sessionKey string, turnStart time.Time) {
+	if state == nil || state.agentSession == nil {
+		return
+	}
+	canceller, ok := state.agentSession.(AgentSessionCanceller)
+	if !ok {
+		state.mu.Lock()
+		state.eventsNeedResync = true
+		state.mu.Unlock()
+		e.cleanupInteractiveState(sessionKey, state)
+		return
+	}
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- canceller.CancelTurn() }()
+	graceTimer := time.NewTimer(10 * time.Second)
+	defer graceTimer.Stop()
+	for {
+		select {
+		case err := <-cancelDone:
+			cancelDone = nil
+			if err != nil {
+				slog.Warn("agent turn budget interrupt failed; closing session",
+					"session_key", sessionKey, "error", err)
+				state.mu.Lock()
+				state.eventsNeedResync = true
+				state.mu.Unlock()
+				e.cleanupInteractiveState(sessionKey, state)
+				return
+			}
+		case event, ok := <-state.agentSession.Events():
+			if !ok || event.Done {
+				state.mu.Lock()
+				state.eventsNeedResync = false
+				state.mu.Unlock()
+				e.notifyDroppedQueuedMessages(state, fmt.Errorf("turn budget exceeded"))
+				slog.Info("agent turn interrupted after tool budget; session preserved",
+					"session_key", sessionKey, "elapsed", time.Since(turnStart))
+				return
+			}
+		case <-graceTimer.C:
+			slog.Error("agent did not stop within grace period after tool budget; closing session",
+				"session_key", sessionKey)
+			state.mu.Lock()
+			state.eventsNeedResync = true
+			state.mu.Unlock()
+			e.cleanupInteractiveState(sessionKey, state)
+			return
+		case <-e.ctx.Done():
+			return
+		}
+	}
 }
 
 // SetEventIdleTimeout sets the maximum time to wait between consecutive agent events.
@@ -4663,7 +4727,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 		case <-turnDeadlineCh:
 			elapsed := time.Since(turnStart)
-			slog.Warn("agent turn exceeded max_turn_time: sending stop signal, will force-kill if needed",
+			slog.Warn("agent turn exceeded max_turn_time: interrupting active turn",
 				"session_key", sessionKey, "max_turn_time", e.maxTurnTime, "elapsed", elapsed)
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
@@ -4673,15 +4737,35 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError),
 				fmt.Sprintf("agent turn exceeded maximum time (%v), stopping", e.maxTurnTime)))
 
-			// Two-phase shutdown: first try a graceful stop so the agent can
-			// write its final state before dying (preserves --resume ability).
-			// If it doesn't exit within a short grace window, force-kill.
-			state.markStopped()
+			// Prefer turn-level interruption so app-server/ACP sessions remain
+			// alive. Backends without that capability close their process.
+			preserveSession := false
+			var cancelDone <-chan error
+			if canceller, ok := state.agentSession.(AgentSessionCanceller); ok {
+				preserveSession = true
+				ch := make(chan error, 1)
+				cancelDone = ch
+				go func() { ch <- canceller.CancelTurn() }()
+			} else {
+				state.markStopped()
+			}
 			gracePeriod := 10 * time.Second
 			graceTimer := time.NewTimer(gracePeriod)
 		graceLoop:
 			for {
 				select {
+				case cancelErr := <-cancelDone:
+					cancelDone = nil
+					if cancelErr != nil {
+						slog.Warn("agent turn interrupt failed; closing session",
+							"session_key", sessionKey, "error", cancelErr)
+						graceTimer.Stop()
+						state.mu.Lock()
+						state.eventsNeedResync = true
+						state.mu.Unlock()
+						e.cleanupInteractiveState(sessionKey, state)
+						return
+					}
 				case evt, ok := <-state.agentSession.Events():
 					if !ok || (ok && evt.Done) {
 						// Agent exited cleanly; state is intact, resume will work.
@@ -4705,8 +4789,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return
 				}
 			}
-			// Graceful exit path: cleanupInteractiveState closes the session,
-			// but eventsNeedResync=false so the next --resume works correctly.
+			// Turn-level cancellation keeps the live session. Legacy backends use
+			// the existing cleanup path and resume from their persisted session ID.
+			if preserveSession {
+				e.notifyDroppedQueuedMessages(state, fmt.Errorf("turn budget exceeded"))
+				slog.Info("agent turn interrupted after max_turn_time; session preserved",
+					"session_key", sessionKey, "elapsed", time.Since(turnStart))
+				return
+			}
 			e.cleanupInteractiveState(sessionKey, state)
 			return
 		case <-e.ctx.Done():
@@ -4861,6 +4951,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			if e.maxToolCalls > 0 && toolCount >= e.maxToolCalls {
+				slog.Warn("agent turn reached tool-call budget; interrupting",
+					"session_key", sessionKey, "max_tool_calls", e.maxToolCalls,
+					"tool", event.ToolName)
+				cp.Finalize(ProgressCardStateFailed)
+				sp.discard()
+				e.send(p, replyCtx, e.i18n.Tf(MsgTurnToolBudgetExceeded, e.maxToolCalls))
+				e.interruptTurnForBudget(state, sessionKey, turnStart)
+				return
+			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages {
@@ -5776,6 +5876,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Error:      event.Error.Error(),
 				})
 				userMsg := fmt.Sprintf(e.i18n.T(MsgError), errMsg)
+				if event.Metadata != nil && event.Metadata["codex_error_kind"] == "capacity" {
+					userMsg = e.i18n.T(MsgModelCapacityPreserved)
+				}
 				for _, h := range agentErrorHandlers {
 					if strings.Contains(errMsg, h.contains) {
 						userMsg = e.i18n.T(h.msgKey)
