@@ -132,6 +132,135 @@ func TestAppServerSession_CollabAgentCallsAreEmittedAsToolEvents(t *testing.T) {
 	}
 }
 
+func TestAppServerSession_ChildThreadNotificationsCannotFinishRootTurn(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 8)}
+	s.threadID.Store("thread-root")
+	s.stateMu.Lock()
+	s.currentTurn = "turn-root"
+	s.stateMu.Unlock()
+
+	childTurnStarted, err := json.Marshal(map[string]any{
+		"threadId": "thread-child",
+		"turn":     map[string]any{"id": "turn-child", "status": "inProgress"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("turn/started", childTurnStarted)
+
+	childMessage, err := json.Marshal(map[string]any{
+		"threadId": "thread-child",
+		"turnId":   "turn-child",
+		"item": map[string]any{
+			"type": "agentMessage",
+			"text": "raw reviewer answer that must never reach the user",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("item/completed", childMessage)
+
+	childTurnCompleted, err := json.Marshal(map[string]any{
+		"threadId": "thread-child",
+		"turn":     map[string]any{"id": "turn-child", "status": "completed"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("turn/completed", childTurnCompleted)
+
+	s.stateMu.Lock()
+	currentTurn := s.currentTurn
+	pendingCount := len(s.pendingMsgs)
+	s.stateMu.Unlock()
+	if currentTurn != "turn-root" {
+		t.Fatalf("child notification changed currentTurn to %q", currentTurn)
+	}
+	if pendingCount != 0 {
+		t.Fatalf("child agent message entered root pendingMsgs: %d", pendingCount)
+	}
+	select {
+	case event := <-s.events:
+		t.Fatalf("child notification emitted root event: %#v", event)
+	default:
+	}
+
+	rootMessage, err := json.Marshal(map[string]any{
+		"threadId": "thread-root",
+		"turnId":   "turn-root",
+		"item": map[string]any{
+			"type": "agentMessage",
+			"text": "ROOT_OK",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("item/completed", rootMessage)
+
+	rootTurnCompleted, err := json.Marshal(map[string]any{
+		"threadId": "thread-root",
+		"turn":     map[string]any{"id": "turn-root", "status": "completed"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("turn/completed", rootTurnCompleted)
+
+	textEvent := <-s.events
+	if textEvent.Type != core.EventText || textEvent.Content != "ROOT_OK" {
+		t.Fatalf("root text event = %#v", textEvent)
+	}
+	resultEvent := <-s.events
+	if resultEvent.Type != core.EventResult || !resultEvent.Done {
+		t.Fatalf("root result event = %#v", resultEvent)
+	}
+}
+
+func TestAppServerSession_ChildThreadIdleAndErrorDoNotAffectRootTurn(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 4)}
+	s.threadID.Store("thread-root")
+	s.stateMu.Lock()
+	s.currentTurn = "turn-root"
+	s.stateMu.Unlock()
+
+	childIdle, err := json.Marshal(map[string]any{
+		"threadId": "thread-child",
+		"status":   map[string]any{"type": "idle"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("thread/status/changed", childIdle)
+
+	childError, err := json.Marshal(map[string]any{
+		"threadId": "thread-child",
+		"turnId":   "turn-child",
+		"error":    map[string]any{"message": "child failed"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.handleNotification("error", childError)
+
+	s.stateMu.Lock()
+	currentTurn := s.currentTurn
+	terminalErr := s.terminalErr
+	s.stateMu.Unlock()
+	if currentTurn != "turn-root" {
+		t.Fatalf("child idle changed currentTurn to %q", currentTurn)
+	}
+	if terminalErr != nil {
+		t.Fatalf("child error contaminated root terminal error: %v", terminalErr)
+	}
+	select {
+	case event := <-s.events:
+		t.Fatalf("child idle/error emitted root event: %#v", event)
+	default:
+	}
+}
+
 func TestAppServerSession_HandleRateLimitsUpdatedCachesUsage(t *testing.T) {
 	s := &appServerSession{}
 	raw, err := json.Marshal(appServerRateLimitsResponse{

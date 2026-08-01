@@ -1237,11 +1237,51 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	}
 }
 
+// acceptsThreadNotification reports whether a thread-scoped app-server
+// notification belongs to the root thread represented by this session.
+//
+// Codex collaboration runs reviewer/sub-agent turns in child threads on the
+// same app-server connection. Those child turns emit the same turn/started,
+// item/*, turn/completed, error, and thread/status/changed notifications as
+// the root thread. Treating them as root events clears currentTurn early and
+// produces an empty foreground result; the real root answer then arrives as
+// an unsolicited second message. Empty thread IDs are accepted for backwards
+// compatibility with older app-server builds that omitted threadId.
+func (s *appServerSession) acceptsThreadNotification(threadID string) bool {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return true
+	}
+	rootThreadID := strings.TrimSpace(s.CurrentSessionID())
+	// A few unit/in-process adapters deliver their first notification before
+	// the thread/start response has populated threadID. At that point there is
+	// no root identity to compare against, so retain the historical behavior.
+	// Normal app-server sessions have a root ID before any user turn starts.
+	if rootThreadID == "" {
+		return true
+	}
+	return threadID == rootThreadID
+}
+
+func (s *appServerSession) ignoreForeignThreadNotification(method, threadID string) bool {
+	if s.acceptsThreadNotification(threadID) {
+		return false
+	}
+	slog.Debug("codex app-server: ignoring child-thread notification",
+		"method", method,
+		"thread_id", threadID,
+		"root_thread_id", s.CurrentSessionID())
+	return true
+}
+
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
 	switch method {
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
 			s.pendingMsgs = s.pendingMsgs[:0]
@@ -1253,18 +1293,27 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	case "item/started":
 		var notif itemNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			s.handleItemStarted(notif.Item)
 		}
 
 	case "item/completed":
 		var notif itemNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			s.handleItemCompleted(notif.Item)
 		}
 
 	case "turn/completed":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			s.finishTurn(notif.Turn.Status, newAppServerAgentError(notif.Turn.Error))
 		}
 
@@ -1276,6 +1325,9 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			} `json:"status"`
 		}
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && notif.Status.Type == "idle" {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			// In codex 0.125+, thread going idle signals turn completion.
 			s.stateMu.Lock()
 			failed := s.terminalErr != nil
@@ -1296,12 +1348,18 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	case "thread/tokenUsage/updated":
 		var notif appServerThreadTokenUsageNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			s.storeContextUsage(mapAppServerTokenUsage(notif))
 		}
 
 	case "error":
 		var notif errorNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil {
+			if s.ignoreForeignThreadNotification(method, notif.ThreadID) {
+				return
+			}
 			failure := notif.Error
 			if failure == nil && strings.TrimSpace(notif.Message) != "" {
 				failure = &appServerTurnFailure{Message: notif.Message}
